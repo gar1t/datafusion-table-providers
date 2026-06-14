@@ -366,3 +366,59 @@ async fn test_sqlite_table_provider_roundtrip(
         "Round-tripped data should match original"
     );
 }
+
+/// End-to-end coverage of the empty-projection path in
+/// `sql_provider_datafusion::get_stream` (#345). `SELECT count(*)` reaches
+/// the table provider with `projection = Some(&[])`; the unparser emits
+/// `SELECT 1 FROM t`. The fix decodes that one-column response and strips
+/// it to zero columns with the row count preserved, so the aggregate sees
+/// the right count and the planner's physical/logical schema check passes.
+/// Sqlite is the in-process driver; the code path under test is not
+/// sqlite-specific.
+mod empty_projection {
+    use super::*;
+
+    #[test_log::test(tokio::test)]
+    async fn count_star() {
+        let pool = SqliteConnectionPoolFactory::new(
+            ":memory:",
+            Mode::Memory,
+            std::time::Duration::from_millis(5000),
+        )
+        .build()
+        .await
+        .expect("sqlite pool");
+        let conn = pool.connect().await.expect("connection");
+        let async_conn = conn.as_async().unwrap();
+        async_conn
+            .execute(
+                "CREATE TABLE t (id INTEGER); INSERT INTO t (id) VALUES (1), (2), (3);",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let sqltable_pool: Arc<DynSqliteConnectionPool> = Arc::new(pool);
+        let table = SqlTable::new("sqlite", &sqltable_pool, "t")
+            .await
+            .expect("table");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+
+        let batches = ctx
+            .sql("SELECT count(*) FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let n = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(n, 3);
+    }
+}
