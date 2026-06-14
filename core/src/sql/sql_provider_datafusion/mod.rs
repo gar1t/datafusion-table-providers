@@ -24,7 +24,10 @@ use std::{
 };
 
 use datafusion::{
-    arrow::datatypes::{DataType, Field, Schema, SchemaRef},
+    arrow::{
+        array::{RecordBatch, RecordBatchOptions},
+        datatypes::{DataType, Field, Schema, SchemaRef},
+    },
     config::ConfigOptions,
     datasource::TableProvider,
     error::{DataFusionError, Result as DataFusionResult},
@@ -256,6 +259,12 @@ impl<T, P> Display for SqlTable<T, P> {
     }
 }
 
+/// Decode schema for the `SELECT 1`-shaped query the unparser emits when
+/// `projection = Some(&[])`. Distinct from the schema this node *publishes*
+/// to the planner — see `SqlExec::execute`.
+///
+/// Unparser reference:
+/// <https://github.com/apache/datafusion/blob/83ce79c39412a4f150167d00e40ea05948c4870f/datafusion/sql/src/unparser/plan.rs#L998>
 static ONE_COLUMN_SCHEMA: LazyLock<SchemaRef> =
     LazyLock::new(|| Arc::new(Schema::new(vec![Field::new("1", DataType::Int64, true)])));
 
@@ -263,20 +272,10 @@ pub fn project_schema_safe(
     schema: &SchemaRef,
     projection: Option<&Vec<usize>>,
 ) -> DataFusionResult<SchemaRef> {
-    let schema = match projection {
-        Some(columns) => {
-            if columns.is_empty() {
-                // If the projection is Some([]) then it gets unparsed as `SELECT 1`, so return a schema with a single Int64 column.
-                //
-                // See: <https://github.com/apache/datafusion/blob/83ce79c39412a4f150167d00e40ea05948c4870f/datafusion/sql/src/unparser/plan.rs#L998>
-                Arc::clone(&ONE_COLUMN_SCHEMA)
-            } else {
-                Arc::new(schema.project(columns)?)
-            }
-        }
+    Ok(match projection {
+        Some(columns) => Arc::new(schema.project(columns)?),
         None => Arc::clone(schema),
-    };
-    Ok(schema)
+    })
 }
 
 pub struct SqlExec<T, P> {
@@ -686,6 +685,30 @@ pub async fn get_stream<T: 'static, P: 'static>(
 ) -> DataFusionResult<SendableRecordBatchStream> {
     let conn = pool.connect().await.map_err(to_execution_error)?;
 
+    // Empty projection: the unparser emits `SELECT 1 FROM ...` (the SQL
+    // response has one column) while the planner expects this node to
+    // publish zero. Decode against the wire shape, then strip columns from
+    // every batch while preserving `num_rows` so downstream aggregates see
+    // the correct row count.
+    if projected_schema.fields().is_empty() {
+        let inner = query_arrow(conn, sql, Some(Arc::clone(&ONE_COLUMN_SCHEMA)))
+            .await
+            .map_err(to_execution_error)?;
+        let out_schema = Arc::clone(&projected_schema);
+        let stream = inner.map_ok(move |b| {
+            RecordBatch::try_new_with_options(
+                Arc::clone(&out_schema),
+                Vec::new(),
+                &RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+            )
+            .expect("0-column RecordBatch with explicit row count")
+        });
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            projected_schema,
+            stream,
+        )));
+    }
+
     query_arrow(conn, sql, Some(projected_schema))
         .await
         .map_err(to_execution_error)
@@ -812,6 +835,38 @@ mod tests {
                 "SELECT `users`.`name`, `users`.`age` FROM `users` WHERE ((`users`.`age` >= 30) AND (`users`.`name` = 'x')) LIMIT 3"
             );
             Ok(())
+        }
+    }
+
+    mod project_schema_safe_tests {
+        use crate::sql::sql_provider_datafusion::project_schema_safe;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        // `Some(&[])` arises from `OptimizeProjections` reducing aggregates
+        // like `count(*)` to a column-less TableScan. The function must
+        // return a 0-column schema to match what the planner expects;
+        // SqlExec's execute path handles the SQL response being `SELECT 1`.
+        #[test]
+        fn empty_projection_yields_empty_schema() {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Utf8, false),
+            ]));
+            let empty: Vec<usize> = vec![];
+
+            assert_eq!(
+                project_schema_safe(&schema, Some(&empty)).unwrap().fields().len(),
+                0
+            );
+            assert_eq!(
+                project_schema_safe(&schema, Some(&vec![1])).unwrap().fields().len(),
+                1
+            );
+            assert_eq!(
+                project_schema_safe(&schema, None).unwrap().fields().len(),
+                2
+            );
         }
     }
 

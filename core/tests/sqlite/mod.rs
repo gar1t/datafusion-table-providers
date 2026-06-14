@@ -598,4 +598,33 @@ mod sort_limit_pushdown {
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 7, "LIMIT without ORDER BY must still cap rows");
     }
+
+    /// End-to-end coverage of the empty-projection path in
+    /// `sql_provider_datafusion::get_stream` (#345). `SELECT count(*)`
+    /// reaches the table provider with `projection = Some(&[])`; the
+    /// unparser emits `SELECT 1 FROM t`. The fix decodes that one-column
+    /// response and strips it to zero columns with the row count preserved,
+    /// so the aggregate sees the right count and the planner's
+    /// physical/logical schema check passes. Sqlite is the in-process
+    /// driver; the code path under test is not sqlite-specific.
+    #[test_log::test(tokio::test)]
+    async fn count_star_empty_projection() {
+        let ctx = SessionContext::new();
+        setup_table(&ctx, "count_star_test").await;
+
+        let batches = ctx
+            .sql("SELECT count(*) FROM count_star_test")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let n = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(n, 20);
+    }
 }
