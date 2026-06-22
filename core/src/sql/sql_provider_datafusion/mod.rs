@@ -540,11 +540,17 @@ mod tests {
             let empty: Vec<usize> = vec![];
 
             assert_eq!(
-                project_schema_safe(&schema, Some(&empty)).unwrap().fields().len(),
+                project_schema_safe(&schema, Some(&empty))
+                    .unwrap()
+                    .fields()
+                    .len(),
                 0
             );
             assert_eq!(
-                project_schema_safe(&schema, Some(&vec![1])).unwrap().fields().len(),
+                project_schema_safe(&schema, Some(&vec![1]))
+                    .unwrap()
+                    .fields()
+                    .len(),
                 1
             );
             assert_eq!(
